@@ -1,7 +1,8 @@
-import os
 from datetime import datetime
+import os
+from zoneinfo import ZoneInfo
 import flask
-from flask import Flask, jsonify
+from flask import Flask, jsonify, request
 
 # --- Monkey patch Flask to support older Flasgger ---
 import markupsafe
@@ -10,6 +11,7 @@ flask.Markup = markupsafe.Markup
 
 from flasgger import Swagger
 import psycopg2
+from psycopg2 import errors as pg_errors
 
 from google.cloud import aiplatform
 from vertexai.preview import reasoning_engines
@@ -28,14 +30,35 @@ swagger = Swagger(app)
 PROJECT_ID = os.environ.get("GCP_PROJECT_ID", "your-gcp-project-id")
 REGION = os.environ.get("GCP_REGION", "us-central1")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+US_EAST_TZ = ZoneInfo("America/New_York")
 
 DB_CONFIG = {
     "dbname": os.environ.get("DB_NAME", "your_db"),
     "user": os.environ.get("DB_USER", "your_user"),
     "password": os.environ.get("DB_PASSWORD", "your_password"),
     "host": os.environ.get("DB_HOST", "localhost"),
-    "port": os.environ.get("DB_PORT", "5432")
+    "port": os.environ.get("DB_PORT", "5432"),
 }
+
+VALID_SOURCES = {"discovered", "manual"}
+VALID_STATUSES = {"Active", "Inactive", "Unknown", "Retired"}
+
+
+def _now_us_east() -> datetime:
+    return datetime.now(US_EAST_TZ)
+
+
+def _parse_optional_timestamp(value):
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=US_EAST_TZ)
+    if isinstance(value, str):
+        normalized = value.replace("Z", "+00:00")
+        parsed = datetime.fromisoformat(normalized)
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=US_EAST_TZ)
+    raise ValueError(f"Invalid timestamp value: {value}")
+
 
 @app.route("/", methods=["GET"])
 def health_check():
@@ -54,6 +77,247 @@ def health_check():
               type: string
     """
     return jsonify({"status": "active", "message": "Ultimate Unified Agent Catalog API is running!"})
+
+
+@app.route("/agent-requests", methods=["POST"])
+def create_agent_request():
+    """
+    Submit a new agent registration request into agent_requests
+    ---
+    consumes:
+      - application/json
+    parameters:
+      - in: body
+        name: body
+        required: true
+        schema:
+          type: object
+          required:
+            - agent_name
+            - cloud_provider
+            - source
+            - owner
+            - status
+            - requested_by
+          properties:
+            agent_name:
+              type: string
+            cloud_provider:
+              type: string
+            cloud_service:
+              type: string
+            account_id:
+              type: string
+            project_id:
+              type: string
+            region:
+              type: string
+            resource_arn:
+              type: string
+            resource_uri:
+              type: string
+            agent_version:
+              type: string
+            deployment_alias:
+              type: string
+            deployment_status:
+              type: string
+            environment:
+              type: string
+            creation_date:
+              type: string
+            last_modified:
+              type: string
+            last_discovered:
+              type: string
+            source:
+              type: string
+              enum: [discovered, manual]
+            description:
+              type: string
+            owner:
+              type: string
+            status:
+              type: string
+              enum: [Active, Inactive, Unknown, Retired]
+            deployed_date:
+              type: string
+            requested_at:
+              type: string
+            requested_by:
+              type: string
+            agent_id:
+              type: string
+    responses:
+      201:
+        description: Agent request created
+      400:
+        description: Validation error
+      409:
+        description: Duplicate pending request for agent_name and cloud_provider
+      500:
+        description: Internal server error
+    """
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"status": "error", "message": "Request body must be valid JSON"}), 400
+
+    required_fields = ["agent_name", "cloud_provider", "source", "owner", "status", "requested_by"]
+    missing = [
+        field for field in required_fields
+        if not isinstance(payload.get(field), str) or not payload.get(field).strip()
+    ]
+    if missing:
+        return jsonify({
+            "status": "error",
+            "message": f"Missing or empty required fields: {', '.join(missing)}",
+        }), 400
+
+    agent_name = payload["agent_name"].strip()
+    cloud_provider = payload["cloud_provider"].strip()
+    source = payload["source"].strip()
+    owner = payload["owner"].strip()
+    status = payload["status"].strip()
+    requested_by = payload["requested_by"].strip()
+
+    if source not in VALID_SOURCES:
+        return jsonify({
+            "status": "error",
+            "message": f"Invalid source '{source}'. Must be one of: {', '.join(sorted(VALID_SOURCES))}",
+        }), 400
+
+    if status not in VALID_STATUSES:
+        return jsonify({
+            "status": "error",
+            "message": f"Invalid status '{status}'. Must be one of: {', '.join(sorted(VALID_STATUSES))}",
+        }), 400
+
+    try:
+        creation_date = _parse_optional_timestamp(payload.get("creation_date"))
+        last_modified = _parse_optional_timestamp(payload.get("last_modified"))
+        last_discovered = _parse_optional_timestamp(payload.get("last_discovered"))
+        requested_at = _parse_optional_timestamp(payload.get("requested_at")) or _now_us_east()
+    except ValueError as exc:
+        return jsonify({"status": "error", "message": str(exc)}), 400
+
+    conn = None
+    cursor = None
+    try:
+        conn = psycopg2.connect(**DB_CONFIG)
+        cursor = conn.cursor()
+
+        cursor.execute(
+            """
+            SELECT request_id
+            FROM agent_requests
+            WHERE LOWER(agent_name) = LOWER(%s)
+              AND LOWER(cloud_provider) = LOWER(%s)
+              AND request_status = 'Pending'
+            LIMIT 1;
+            """,
+            (agent_name, cloud_provider),
+        )
+        existing = cursor.fetchone()
+        if existing:
+            conn.rollback()
+            return jsonify({
+                "status": "error",
+                "message": "A pending request already exists for this agent_name and cloud_provider",
+                "existing_request_id": existing[0],
+            }), 409
+
+        insert_query = """
+            INSERT INTO agent_requests (
+                agent_name,
+                cloud_provider,
+                cloud_service,
+                account_id,
+                project_id,
+                region,
+                resource_arn,
+                resource_uri,
+                agent_version,
+                deployment_alias,
+                deployment_status,
+                environment,
+                creation_date,
+                last_modified,
+                last_discovered,
+                source,
+                description,
+                owner,
+                status,
+                deployed_date,
+                requested_at,
+                requested_by,
+                request_status,
+                agent_id
+            ) VALUES (
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                COALESCE(%s, CURRENT_TIMESTAMP),
+                COALESCE(%s, CURRENT_TIMESTAMP),
+                %s, %s, %s, %s, %s, %s, %s, %s, 'Pending', %s
+            )
+            RETURNING request_id, request_status, requested_at;
+        """
+
+        cursor.execute(
+            insert_query,
+            (
+                agent_name,
+                cloud_provider,
+                payload.get("cloud_service"),
+                payload.get("account_id"),
+                payload.get("project_id"),
+                payload.get("region"),
+                payload.get("resource_arn"),
+                payload.get("resource_uri"),
+                payload.get("agent_version"),
+                payload.get("deployment_alias"),
+                payload.get("deployment_status"),
+                payload.get("environment"),
+                creation_date,
+                last_modified,
+                last_discovered,
+                source,
+                payload.get("description"),
+                owner,
+                status,
+                payload.get("deployed_date"),
+                requested_at,
+                requested_by,
+                payload.get("agent_id"),
+            ),
+        )
+
+        created = cursor.fetchone()
+        conn.commit()
+
+        return jsonify({
+            "status": "success",
+            "message": "Agent request submitted",
+            "request_id": created[0],
+            "request_status": created[1],
+            "requested_at": created[2].isoformat() if hasattr(created[2], "isoformat") else str(created[2]),
+        }), 201
+
+    except pg_errors.UniqueViolation:
+        if conn:
+            conn.rollback()
+        return jsonify({
+            "status": "error",
+            "message": "A pending request already exists for this agent_name and cloud_provider",
+        }), 409
+    except Exception as e:
+        if conn:
+            conn.rollback()
+        return jsonify({"status": "error", "message": str(e)}), 500
+    finally:
+        if cursor:
+            cursor.close()
+        if conn:
+            conn.close()
+
 
 @app.route("/sync-agents", methods=["POST"])
 def trigger_sync():
@@ -102,9 +366,9 @@ def trigger_sync():
                     "deployment_alias": "production",
                     "deployment_status": "ACTIVE",
                     "environment": "production",
-                    "creation_date": datetime.utcnow().isoformat() + "Z",
-                    "last_modified": datetime.utcnow().isoformat() + "Z",
-                    "last_discovered": datetime.utcnow().isoformat() + "Z"
+                    "creation_date": _now_us_east().isoformat(),
+                    "last_modified": _now_us_east().isoformat(),
+                    "last_discovered": _now_us_east().isoformat()
                 })
         except Exception as e:
             print(f"Warning: Error fetching Vertex AI Reasoning Engines: {e}")
@@ -132,9 +396,9 @@ def trigger_sync():
                     "deployment_alias": "production",
                     "deployment_status": "ACTIVE",
                     "environment": "production",
-                    "creation_date": datetime.utcnow().isoformat() + "Z",
-                    "last_modified": datetime.utcnow().isoformat() + "Z",
-                    "last_discovered": datetime.utcnow().isoformat() + "Z"
+                    "creation_date": _now_us_east().isoformat(),
+                    "last_modified": _now_us_east().isoformat(),
+                    "last_discovered": _now_us_east().isoformat()
                 })
         except Exception as e:
             print(f"Warning: Error fetching Dialogflow CX agents: {e}")
@@ -161,9 +425,9 @@ def trigger_sync():
                     "deployment_alias": "production",
                     "deployment_status": "ACTIVE",
                     "environment": "production",
-                    "creation_date": datetime.utcnow().isoformat() + "Z",
-                    "last_modified": datetime.utcnow().isoformat() + "Z",
-                    "last_discovered": datetime.utcnow().isoformat() + "Z"
+                    "creation_date": _now_us_east().isoformat(),
+                    "last_modified": _now_us_east().isoformat(),
+                    "last_discovered": _now_us_east().isoformat()
                 })
         except Exception as e:
             print(f"Warning: Error fetching Vertex AI Agent Builder engines: {e}")
@@ -189,9 +453,9 @@ def trigger_sync():
                         "deployment_alias": "developer-sandbox",
                         "deployment_status": "ACTIVE",
                         "environment": "development",
-                        "creation_date": datetime.utcnow().isoformat() + "Z",
-                        "last_modified": datetime.utcnow().isoformat() + "Z",
-                        "last_discovered": datetime.utcnow().isoformat() + "Z"
+                        "creation_date": _now_us_east().isoformat(),
+                        "last_modified": _now_us_east().isoformat(),
+                        "last_discovered": _now_us_east().isoformat()
                     })
         except Exception as e:
             print(f"Warning: Error fetching Google AI Studio Managed Agents: {e}")
@@ -217,9 +481,9 @@ def trigger_sync():
                     "deployment_alias": "marketplace-prod",
                     "deployment_status": str(entitlement.state),
                     "environment": "production",
-                    "creation_date": datetime.utcnow().isoformat() + "Z",
-                    "last_modified": datetime.utcnow().isoformat() + "Z",
-                    "last_discovered": datetime.utcnow().isoformat() + "Z"
+                    "creation_date": _now_us_east().isoformat(),
+                    "last_modified": _now_us_east().isoformat(),
+                    "last_discovered": _now_us_east().isoformat()
                 })
         except Exception as e:
             print(f"Warning: Error fetching Cloud Marketplace entitlements: {e}")
