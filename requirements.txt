@@ -1,0 +1,10 @@
+Flask==2.2.5
+Werkzeug==2.2.3
+flasgger==0.9.5
+psycopg2-binary==2.9.10
+google-cloud-aiplatform
+google-cloud-dialogflow-cx
+google-cloud-discoveryengine
+google-cloud-commerce-consumer-procurement
+gunicorn==23.0.0
+google-genai
